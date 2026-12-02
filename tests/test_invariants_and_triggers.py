@@ -214,3 +214,132 @@ def test_audit_trigger_captures_account_mutations(test_dsn: str) -> None:
     assert len(rows) == 2
     assert rows[0] == ("INSERT", None, "Audit Test Account")
     assert rows[1] == ("UPDATE", "Audit Test Account", "Audit Test Account Renamed")
+
+
+def test_global_idempotency_key_blocks_duplicate_across_different_dates(test_dsn: str) -> None:
+    with psycopg.connect(test_dsn) as conn:
+        asset_id = _account_id(conn, "1.1.01")
+        rev_id = _account_id(conn, "4.1.01")
+
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO journal_entries (posted_date, idempotency_key, description)
+                VALUES (DATE '2026-07-01', 'global-idem-key-01', 'First posting')
+                RETURNING id
+                """
+            )
+            row = cur.fetchone()
+            assert row is not None
+            je_id = int(row[0])
+            cur.execute(
+                """
+                INSERT INTO ledger_lines (
+                    journal_entry_id, posted_date, account_id, side, amount_cents, currency
+                )
+                VALUES
+                    (%s, DATE '2026-07-01', %s, 'DEBIT',  2000, 'BRL'),
+                    (%s, DATE '2026-07-01', %s, 'CREDIT', 2000, 'BRL')
+                """,
+                (je_id, asset_id, je_id, rev_id),
+            )
+        conn.commit()
+
+        # Re-using the exact same idempotency_key on a DIFFERENT posted_date must fail (23505)
+        with (
+            conn.cursor() as cur,
+            pytest.raises(psycopg.errors.UniqueViolation),
+        ):
+            cur.execute(
+                """
+                INSERT INTO journal_entries (posted_date, idempotency_key, description)
+                VALUES (DATE '2026-08-15', 'global-idem-key-01', 'Duplicate on another date')
+                """
+            )
+        conn.rollback()
+
+
+def test_hardened_immutability_blocks_id_created_at_unreconcile_truncate_and_reversed(
+    test_dsn: str,
+) -> None:
+    with psycopg.connect(test_dsn) as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT id, posted_date FROM ledger_lines WHERE reconciled = TRUE LIMIT 1")
+            row = cur.fetchone()
+            assert row is not None
+            line_id, posted_date = int(row[0]), row[1]
+
+        # 1. Updating id is blocked
+        with (
+            conn.cursor() as cur,
+            pytest.raises(psycopg.errors.CheckViolation, match="immutable"),
+        ):
+            cur.execute(
+                "UPDATE ledger_lines SET id = id + 999999 WHERE id = %s AND posted_date = %s",
+                (line_id, posted_date),
+            )
+        conn.rollback()
+
+        # 2. Updating created_at is blocked
+        with (
+            conn.cursor() as cur,
+            pytest.raises(psycopg.errors.CheckViolation, match="immutable"),
+        ):
+            cur.execute(
+                "UPDATE ledger_lines SET created_at = NOW() - INTERVAL '10 days' "
+                "WHERE id = %s AND posted_date = %s",
+                (line_id, posted_date),
+            )
+        conn.rollback()
+
+        # 3. Unreconciling (TRUE -> FALSE) is blocked
+        with (
+            conn.cursor() as cur,
+            pytest.raises(psycopg.errors.CheckViolation, match="unreconcile"),
+        ):
+            cur.execute(
+                "UPDATE ledger_lines SET reconciled = FALSE, reconciled_at = NULL "
+                "WHERE id = %s AND posted_date = %s",
+                (line_id, posted_date),
+            )
+        conn.rollback()
+
+        # 4. TRUNCATE on parent and on child partition is blocked
+        with (
+            conn.cursor() as cur,
+            pytest.raises(psycopg.errors.CheckViolation, match="TRUNCATE is forbidden"),
+        ):
+            cur.execute("TRUNCATE ledger_lines")
+        conn.rollback()
+
+        with (
+            conn.cursor() as cur,
+            pytest.raises(psycopg.errors.CheckViolation, match="TRUNCATE is forbidden"),
+        ):
+            cur.execute("TRUNCATE ledger_lines_2026_01")
+        conn.rollback()
+
+        # 5. Inserting lines into a REVERSED journal entry is blocked
+        asset_id = _account_id(conn, "1.1.01")
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO journal_entries (posted_date, idempotency_key, status, description)
+                VALUES (DATE '2026-07-02', 'test-reversed-entry', 'REVERSED', 'Already reversed')
+                RETURNING id
+                """
+            )
+            rev_je_row = cur.fetchone()
+            assert rev_je_row is not None
+            rev_je_id = int(rev_je_row[0])
+            with pytest.raises(psycopg.errors.CheckViolation, match="REVERSED"):
+                cur.execute(
+                    """
+                    INSERT INTO ledger_lines (
+                        journal_entry_id, posted_date, account_id, side, amount_cents, currency
+                    )
+                    VALUES (%s, DATE '2026-07-02', %s, 'DEBIT', 1000, 'BRL')
+                    """,
+                    (rev_je_id, asset_id),
+                )
+        conn.rollback()

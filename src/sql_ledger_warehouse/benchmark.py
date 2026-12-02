@@ -133,7 +133,11 @@ def run_index_benchmarks(conn: psycopg.Connection[Any]) -> dict[str, Any]:
         ),
     ]
 
-    # 1. Drop performance indexes (from 0004) temporarily to measure BEFORE baseline cleanly
+    # 1. Drop performance indexes (from 0004) temporarily to measure BEFORE baseline cleanly,
+    #    always restoring them inside finally so interrupted runs never leave indexes missing.
+    idx_sql = (MIGRATIONS_DIR / "0004_performance_indexes.sql").read_text(encoding="utf-8")
+    before_metrics: dict[str, tuple[float, int, list[str]]] = {}
+
     with conn.cursor() as cur:
         cur.execute("DROP INDEX IF EXISTS ix_ledger_lines_account_date_id")
         cur.execute("DROP INDEX IF EXISTS ix_ledger_lines_unreconciled_date")
@@ -142,15 +146,14 @@ def run_index_benchmarks(conn: psycopg.Connection[Any]) -> dict[str, Any]:
         cur.execute("ANALYZE ledger_lines")
     conn.commit()
 
-    before_metrics: dict[str, tuple[float, int, list[str]]] = {}
-    for name, _idx_type, sql, params in queries:
-        before_metrics[name] = _run_explain_median(conn, sql, params)
-
-    # 2. Apply 0004_performance_indexes.sql and VACUUM ANALYZE for Index Only Scan visibility map
-    idx_sql = (MIGRATIONS_DIR / "0004_performance_indexes.sql").read_text(encoding="utf-8")
-    with conn.cursor() as cur:
-        cur.execute(idx_sql)
-    conn.commit()
+    try:
+        for name, _idx_type, sql, params in queries:
+            before_metrics[name] = _run_explain_median(conn, sql, params)
+    finally:
+        # 2. Always restore 0004_performance_indexes.sql
+        with conn.cursor() as cur:
+            cur.execute(idx_sql)
+        conn.commit()
 
     prev_autocommit = conn.autocommit
     conn.autocommit = True

@@ -7,11 +7,11 @@ Projeto de modelagem relacional e SQL avançado sobre **PostgreSQL 16**, combina
 Sistemas financeiros não podem depender apenas de validação na camada de aplicação para preservar o equilíbrio contábil. Este repositório demonstra como impor regras fortes diretamente no PostgreSQL 16 e escalar consultas analíticas sobre o mesmo modelo:
 
 - **Schema OLTP normalizado em partida dobrada** (`sql/migrations/0001_oltp_core.sql`):
-  - `customers`, `products`, `fee_schedules`, `accounts` (árvore hierárquica auto-referenciada), `journal_entries` e `ledger_lines` (**particionadas mensalmente por `RANGE (posted_date)`** de `2025-01` a `2026-12` + partição `DEFAULT`), `settlement_queue` e `audit_log`.
+  - `customers`, `products`, `fee_schedules`, `accounts` (árvore hierárquica auto-referenciada), `journal_entries` e `ledger_lines` (**particionadas mensalmente por `RANGE (posted_date)`** de `2025-01` a `2028-12` + partição `DEFAULT` + função `ensure_monthly_partitions`), `journal_idempotency_keys` (unicidade global de `idempotency_key` entre partições), `settlement_queue` e `audit_log`.
   - Valores monetários estritamente em **centavos inteiros (`BIGINT`)** com `CHECK (amount_cents > 0)`.
 - **Invariantes e triggers no banco** (`sql/migrations/0002_invariants_and_triggers.sql`):
   - **Equilíbrio de partida dobrada garantido no `COMMIT`**: `CONSTRAINT TRIGGER ... DEFERRABLE INITIALLY DEFERRED` em `journal_entries` e `ledger_lines` exige ≥ 2 linhas, moeda única e `SUM(DEBIT) = SUM(CREDIT)` por lançamento.
-  - **Imutabilidade contábil**: impede `DELETE` e `UPDATE` de campos financeiros em `ledger_lines` (correções só por lançamento de estorno), permitindo apenas atualizar `reconciled` / `reconciled_at`.
+  - **Imutabilidade contábil**: impede `DELETE`, `TRUNCATE` (na tabela pai e em cada partição), `UPDATE` de campos financeiros/identidade (`id`, `amount_cents`, `side`, `account_id`, `created_at`), desreconciliação (`TRUE → FALSE`) e inserção de linhas em lançamentos `REVERSED`; permite apenas marcar a conciliação de forma unidirecional (`FALSE → TRUE`).
   - **Guarda de conta analítica**: bloqueia lançamentos em contas sintéticas (`is_posting_account = FALSE`), inativas ou com moeda divergente.
   - **Auditoria append-only**: triggers em `accounts` e `fee_schedules` gravam `old_data` e `new_data` em `JSONB` na tabela `audit_log`.
 - **Migrações versionadas com checksum** (`src/sql_ledger_warehouse/migrator.py`): aplicação idempotente com verificação `SHA-256` em `schema_migrations` (aborta se uma migração já aplicada for alterada).
@@ -33,6 +33,7 @@ erDiagram
     accounts ||--o{ accounts : parent_of
     accounts ||--o{ ledger_lines : debits_or_credits
     journal_entries ||--|{ ledger_lines : contains
+    journal_entries ||--o| journal_idempotency_keys : enforces_global_idempotency
     journal_entries ||--o{ settlement_queue : enqueues
 
     customers {
@@ -75,11 +76,18 @@ erDiagram
     journal_entries {
         bigint id PK
         date posted_date PK
-        varchar idempotency_key UK
+        varchar idempotency_key
         bigint customer_id FK
         bigint product_id FK
         varchar status
         varchar description
+    }
+
+    journal_idempotency_keys {
+        varchar idempotency_key PK
+        bigint journal_entry_id FK
+        date posted_date FK
+        timestamptz created_at
     }
 
     ledger_lines {
@@ -132,7 +140,7 @@ erDiagram
 | `Q2_partial_unreconciled_queue_30d` | Parcial `(posted_date, account_id) WHERE NOT reconciled` | `1,528 ms` | `0,046 ms` | **33,22×** | `559 → 106` | `Seq Scan → Index Scan` |
 | `Q3_composite_running_balance_quarter` | Composto `(account_id, posted_date, id)` | `23,274 ms` | `0,307 ms` | **75,81×** | `1.785 → 380` | `Seq Scan → Index Scan` |
 
-> **Observação:** mesmo no cenário "antes", o particionamento declarativo por `posted_date` já realizava *partition pruning* (lendo apenas as 1–3 partições da janela consultada em vez das 24 partições completas). Os índices de `0004` eliminam os *Seq Scans* dentro das partições podadas e, no caso da Q1, o índice *covering* + `VACUUM ANALYZE` habilita `Index Only Scan` com 92,2% menos blocos lidos.
+> **Observação:** mesmo no cenário "antes", o particionamento declarativo por `posted_date` já realizava *partition pruning* (lendo apenas as 1–3 partições da janela consultada em vez das 48 partições mensais). Os índices de `0004` eliminam os *Seq Scans* dentro das partições podadas e, no caso da Q1, o índice *covering* + `VACUUM ANALYZE` habilita `Index Only Scan` com 92,2% menos blocos lidos. Os tempos em milissegundos são medianas de uma execução local e variam naturalmente conforme cache do sistema operacional e carga da máquina; a redução de buffers e a mudança nos tipos de scan (`Seq Scan → Index Only Scan / Index Scan`) são determinísticas.
 
 ## PostgreSQL 16 × SQL Server (T-SQL): comparação de dialeto
 
@@ -140,7 +148,7 @@ Como referência prática para quem transita entre **SQL Server** e **PostgreSQL
 
 | Recurso | PostgreSQL 16 (usado aqui) | SQL Server (T-SQL) | Diferença prática |
 |---|---|---|---|
-| Chave autoincremental | `BIGINT GENERATED ALWAYS AS IDENTITY` | `BIGINT IDENTITY(1,1)` | PostgreSQL segue o padrão ANSI SQL; `BY DEFAULT` permite inserir IDs explícitos no seed sem `SET IDENTITY_INSERT ON`. |
+| Chave autoincremental | `GENERATED ALWAYS` / `BY DEFAULT AS IDENTITY` | `BIGINT IDENTITY(1,1)` | PostgreSQL segue o padrão ANSI SQL; tabelas mestras usam `ALWAYS`, enquanto `journal_entries`/`ledger_lines` usam `BY DEFAULT` para permitir IDs explícitos no seed sem `SET IDENTITY_INSERT ON`. |
 | Invariante multi-linha no `COMMIT` | `CONSTRAINT TRIGGER ... DEFERRABLE INITIALLY DEFERRED` | Não existe trigger diferido até o `COMMIT` | No SQL Server, validações multi-linha de partida dobrada costumam ficar em *stored procedure* transacional ou validação explícita antes do `COMMIT`. |
 | Particionamento por data | `PARTITION BY RANGE (posted_date)` declarativo | `PARTITION FUNCTION` + `PARTITION SCHEME` + *filegroups* | No PostgreSQL, cada partição é uma tabela filha gerenciável diretamente (`ATTACH`/`DETACH PARTITION`). |
 | Fila concorrente sem contenção | `SELECT ... FOR UPDATE SKIP LOCKED` | `SELECT ... WITH (UPDLOCK, ROWLOCK, READPAST)` | Mesma semântica de fila concorrente; sintaxe de *table hints* no T-SQL vs cláusula `FOR UPDATE` no Postgres. |
@@ -190,7 +198,8 @@ Os testes criam e destroem automaticamente um banco isolado (`ledger_warehouse_t
 
 ## Limitações conhecidas
 
-- As partições mensais em `0001_oltp_core.sql` cobrem `2025-01` até `2026-12` (lançamentos fora dessa faixa caem na partição `DEFAULT`); em produção, recomenda-se automação de criação de partições futuras (ex.: `pg_partman` ou job mensal).
+- As partições mensais pré-criadas cobrem `2025-01` até `2028-12`, e a função `ensure_monthly_partitions(p_from, p_to)` permite estender meses futuros de forma idempotente. Caso algum lançamento caia na partição `DEFAULT` antes da criação da partição mensal correspondente, o PostgreSQL bloqueia `CREATE TABLE ... PARTITION OF` até que essas linhas sejam drenadas (mover para tabela temporária, criar a partição do mês e reinserir).
+- A view materializada `mv_monthly_product_revenue` usa `INNER JOIN` com `customers` e `products`; lançamentos contábeis internos sem cliente ou produto associado são contabilizados em `mv_daily_account_balances` e no balancete hierárquico, mas não entram na visão de receita por produto.
 - O trigger `DEFERRABLE INITIALLY DEFERRED` valida cada lançamento no `COMMIT`, o que impõe custo proporcional em cargas massivas (`150,3 s` para `1.100.000` linhas com validação linha a linha ativa). Em cargas de migração histórica, normalmente se valida o lote previamente ou se usa particionamento com `ATTACH PARTITION`.
 - O `docker-compose.yml` usa credenciais padrão de desenvolvimento local (`ledger_dev_only`); nunca reutilize esses valores fora de ambiente local.
 
