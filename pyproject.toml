@@ -1,0 +1,47 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "sql-ledger-warehouse"
+version = "0.1.0"
+description = "PostgreSQL 16 double-entry financial ledger, partitioning, analytical warehouse, and real EXPLAIN ANALYZE benchmarks."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.12"
+authors = [
+  { name = "EaRHickenbick", email = "247381262+EaRodriguesH@users.noreply.github.com" },
+]
+dependencies = [
+  "psycopg[binary]>=3.2.3,<4.0.0",
+]
+
+[project.scripts]
+slw = "sql_ledger_warehouse.cli:main"
+
+[dependency-groups]
+dev = [
+  "mypy>=1.13.0,<2.0.0",
+  "pytest>=8.3.3,<9.0.0",
+  "ruff>=0.8.0,<1.0.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/sql_ledger_warehouse"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "N", "UP", "B", "C4", "SIM", "RUF"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+mypy_path = "src"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q --strict-markers"

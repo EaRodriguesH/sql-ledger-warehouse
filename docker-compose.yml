@@ -1,0 +1,28 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: sql-ledger-warehouse-pg16
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-ledger}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ledger_dev_only}
+      POSTGRES_DB: ${POSTGRES_DB:-ledger_warehouse}
+    ports:
+      - "${POSTGRES_PORT:-5435}:5432"
+    command:
+      - postgres
+      - -c
+      - shared_buffers=256MB
+      - -c
+      - work_mem=32MB
+      - -c
+      - effective_cache_size=1GB
+    volumes:
+      - pg16_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-ledger} -d ${POSTGRES_DB:-ledger_warehouse}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  pg16_data:
